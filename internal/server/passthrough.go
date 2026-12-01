@@ -39,11 +39,9 @@ func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request) {
 	s.metrics.ActiveRequests.Inc()
 	defer s.metrics.ActiveRequests.Dec()
 
-	releaseUser := s.enterUser(w, r)
-	if releaseUser == nil {
-		return
-	}
-	defer releaseUser()
+	guardedBody, unbindBodyRead := s.guardRequestBody(w, r)
+	defer unbindBodyRead()
+	r.Body = guardedBody
 
 	release := s.acquireSlot(r)
 	if release == nil {

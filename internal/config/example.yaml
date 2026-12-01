@@ -1,10 +1,8 @@
 # synapse example configuration.
 #
-# The proxy forwards the client's Authorization header verbatim and needs
-# no credentials to run. The only optional exception is users.keys below:
-# registering keys there for per-user queueing stores them hashed (never
-# in plaintext) — or use key_hash from the start and keep even the config
-# file credential-free.
+# The proxy forwards the client's Authorization header verbatim, stores no
+# credentials, and applies no concurrency limits of its own: the upstream
+# (and its own per-key limiter) sets the pace for every route.
 
 server:
   # Listen address. 0.0.0.0 exposes the proxy to the LAN (see README:
@@ -63,37 +61,6 @@ limits:
   max_body_bytes: 67108864        # 64 MiB
   # Max single SSE data line (large tool arguments arrive as one line).
   max_sse_line_bytes: 16777216    # 16 MiB
-
-# Per-API-key concurrency queueing. Opt-in: absent or enabled:false means
-# no per-user limiting (all requests pass as before). When enabled, EVERY
-# key — listed or not — queues at the same default limit; there is no
-# unregistered-key bypass.
-users:
-  enabled: false
-  # Concurrent upstream requests allowed per user. Requests beyond this
-  # wait in a FIFO queue instead of hitting the upstream's own limits.
-  # A streaming request holds its slot until the last byte. Default 90:
-  # just under gateways that 429 around 100 concurrent requests per key.
-  default_concurrency: 90
-  # Requests per user that may wait for a slot; beyond this the proxy
-  # answers 429 immediately with Retry-After. 0 = unlimited queue.
-  max_queue: 128
-  # Max time a request may wait in the queue before the proxy answers 429.
-  # Queued requests cannot receive any bytes (not even SSE keep-alives),
-  # so this must end before clients time out and retry on their own.
-  queue_timeout: 120s
-  # Optional per-user names and concurrency overrides. Listing is never
-  # required for limiting — every key queues at default_concurrency. Give
-  # a raw key (hashed at load — plaintext never persists in the running
-  # config or logs) or a sha256:<64 hex> hash computed with, e.g.,
-  #   printf %s "Bearer sk-..." | sha256sum
-  keys: []
-  # keys:
-  #   - name: dean
-  #     key: "Bearer sk-live-..."
-  #     concurrency: 90
-  #   - name: ci
-  #     key_hash: "sha256:9f3a...64hex"
 
 upstream_retry:
   # Absorb transient upstream 429s with bounded, slot-holding retries.
@@ -201,6 +168,9 @@ timeouts:
   idle: 5m            # idle keep-alive connections
   stream_write: 5m    # max stall writing to a slow streaming client
   header_write: 60s   # max wait for client request headers
+  body_read: 2m       # max silence while a client uploads its body
+                      # (idle: refreshed per read, so a slow but
+                      # progressing upload is never cut off)
 
 shutdown:
   # Grace period for in-flight requests (incl. streaming) on SIGTERM.
