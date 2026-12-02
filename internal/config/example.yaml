@@ -54,12 +54,30 @@ upstream:
   anthropic_mode: passthrough
 
 limits:
-  # Max in-flight proxy requests; further requests queue (backpressure).
-  # 0 = unlimited (trusted/internal deployments; upstream sets the pace).
-  max_concurrency: 200
-  # Max client request body size (bytes).
-  max_body_bytes: 67108864        # 64 MiB
+  # Resource limits. Both of the first two are off by default: the proxy's job
+  # is to translate and forward, not to police its clients. They are here
+  # because a shared or internet-exposed deployment usually wants them.
+  #
+  # Max in-flight proxy requests; the excess queues (backpressure).
+  # 0 = unlimited (default): no local throttle, the upstream's own 429s are
+  # the only brake. A shared deployment usually sets 200.
+  max_concurrency: 0
+  #
+  # Max client request body size (bytes), and the max upstream response body
+  # the converted route will parse. 0 = unlimited (default).
+  #
+  # What unlimited costs: the transparent routes stream the body and hold
+  # nothing (measured 2026-12-02: 100 MiB moved RSS by 0.7 MiB), but the
+  # converted /v1/responses route must decode the whole request (its text
+  # becomes Go strings) and then marshal a translated second body — measured
+  # 542 MiB of RSS for a 100 MiB request, 5.4x. Spooling the raw bytes to a
+  # file would not remove that: the decode dominates. On a shared or exposed
+  # deployment set this; 67108864 (64 MiB) is the ceiling this shipped with
+  # before it defaulted to unlimited.
+  max_body_bytes: 0
   # Max single SSE data line (large tool arguments arrive as one line).
+  # Not unlimited: the parser holds one line at a time, and a line is never a
+  # document.
   max_sse_line_bytes: 16777216    # 16 MiB
 
 upstream_retry:

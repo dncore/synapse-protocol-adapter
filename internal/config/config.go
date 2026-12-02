@@ -213,11 +213,25 @@ func (u Upstream) URL() string {
 // Limits bounds resource usage.
 type Limits struct {
 	// MaxConcurrency caps in-flight proxy requests; further requests
-	// queue (backpressure). 0 means unlimited — for trusted/internal
-	// deployments that prefer to let the upstream set the pace.
+	// queue (backpressure). 0 — the default — means unlimited: the proxy
+	// forwards and lets the upstream set the pace with its own 429s.
 	MaxConcurrency int `yaml:"max_concurrency"`
-	MaxBodyBytes   int `yaml:"max_body_bytes"`
-	MaxSSELine     int `yaml:"max_sse_line_bytes"`
+	// MaxBodyBytes bounds the client request body the proxy holds, and the
+	// upstream response body it parses. 0 — the default — means unlimited.
+	//
+	// Unlimited costs nothing on the transparent routes: they stream the body
+	// and never hold it (measured 2026-12-02, a 100 MiB request moved peak RSS
+	// by 0.7 MiB). It is not free on the converted /v1/responses route, which
+	// must decode the whole document — every input string becomes a Go string
+	// — and then marshal a translated second body: the same 100 MiB request
+	// peaked at 542 MiB of RSS, 5.4x the input. That amplification is inherent
+	// to translating the document (spooling the raw bytes to a file removes at
+	// most one of the copies), so it is documented rather than capped. Set a
+	// positive value to bound it; 67108864 restores the previous ceiling.
+	MaxBodyBytes int `yaml:"max_body_bytes"`
+	// MaxSSELine bounds one SSE data line. Not unlimited by default: the
+	// parser holds a line at a time, and a single line is never a document.
+	MaxSSELine int `yaml:"max_sse_line_bytes"`
 }
 
 // UpstreamRetry absorbs transient upstream 429s (a gateway's "too many
@@ -278,8 +292,12 @@ func Defaults() Config {
 		Server:   Server{Listen: "0.0.0.0:8787"},
 		Upstream: Upstream{BaseURL: "http://127.0.0.1:8000/v1", ResponsesMode: "convert", AnthropicMode: AnthropicModePassthrough},
 		Limits: Limits{
-			MaxConcurrency: 200,
-			MaxBodyBytes:   64 << 20, // 64 MiB: conversation histories can be large
+			// No limits by default: this is a protocol translator, not a
+			// policing gateway. Both stay configurable — see
+			// Limits.MaxBodyBytes for what the converting route costs without
+			// a cap, and set one on shared or internet-exposed deployments.
+			MaxConcurrency: 0,
+			MaxBodyBytes:   0,
 			MaxSSELine:     16 << 20, // 16 MiB max SSE data line
 		},
 		UpstreamRetry: UpstreamRetry{
@@ -512,8 +530,8 @@ func Validate(cfg *Config) error {
 	if cfg.Limits.MaxConcurrency < 0 {
 		errs = append(errs, errors.New("limits.max_concurrency must be >= 0 (0 = unlimited)"))
 	}
-	if cfg.Limits.MaxBodyBytes <= 0 {
-		errs = append(errs, errors.New("limits.max_body_bytes must be > 0"))
+	if cfg.Limits.MaxBodyBytes < 0 {
+		errs = append(errs, errors.New("limits.max_body_bytes must be >= 0 (0 = unlimited)"))
 	}
 	if err := validateUpstreamRetry(cfg); err != nil {
 		errs = append(errs, err)

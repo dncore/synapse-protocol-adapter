@@ -169,6 +169,7 @@ func (s *Server) Run(ctx context.Context) error {
 		"tls", s.dualProto(),
 		"upstream", s.cfg.Upstream.URL(),
 		"max_concurrency", s.cfg.Limits.MaxConcurrency,
+		"max_body_bytes", s.cfg.Limits.MaxBodyBytes,
 		"version", Version,
 	)
 

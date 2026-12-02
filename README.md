@@ -406,8 +406,8 @@ credentials by design.** See [`config.example.yaml`](config.example.yaml).
 | `upstream.base_url` | `http://127.0.0.1:8000/v1` | `PROXY_UPSTREAM_BASE_URL` | Everything before the completions path |
 | `upstream.path` | `/chat/completions` | `PROXY_UPSTREAM_PATH` | Appended to `base_url`; `/completions` for legacy backends |
 | `upstream.responses_mode` | `convert` | `PROXY_UPSTREAM_RESPONSES_MODE` | `convert` translates `POST /v1/responses` to chat completions; `passthrough` forwards it to the upstream's **native** `/responses` endpoint (for providers that already implement the Responses API — keeps reasoning items, server-side tools, store semantics intact) |
-| `limits.max_concurrency` | `200` | `PROXY_LIMITS_MAX_CONCURRENCY` | Max in-flight requests; others queue (backpressure). `0` = unlimited |
-| `limits.max_body_bytes` | `67108864` | `PROXY_LIMITS_MAX_BODY_BYTES` | Max client request body (bytes) |
+| `limits.max_concurrency` | `0` | `PROXY_LIMITS_MAX_CONCURRENCY` | Max in-flight requests; the excess queues (backpressure). `0` = unlimited, the default (see [Resource limits](#resource-limits-are-off-by-default)) |
+| `limits.max_body_bytes` | `0` | `PROXY_LIMITS_MAX_BODY_BYTES` | Max client request body (bytes), and the max upstream response body the converted route parses. `0` = unlimited, the default (see [Resource limits](#resource-limits-are-off-by-default)) |
 | `limits.max_sse_line_bytes` | `16777216` | — | Max single SSE data line (large tool arguments) |
 | `upstream_retry.enabled` | `true` | `PROXY_UPSTREAM_RETRY_ENABLED` | Absorb transient upstream 429s (see [Upstream 429 absorption](#upstream-429-absorption-upstream_retry)); off relays 429s verbatim |
 | `upstream_retry.max_attempts` | `5` | `PROXY_UPSTREAM_RETRY_MAX_ATTEMPTS` | Total upstream attempts, first included; `1` disables retrying |
@@ -436,6 +436,43 @@ synapse check-config --config config.yaml
 ```
 
 Invalid configuration exits non-zero with the exact field and expectation.
+
+### Resource limits are off by default
+
+`limits.max_concurrency` and `limits.max_body_bytes` both default to `0` —
+unlimited. The proxy translates and forwards; it does not police its clients,
+and it adds no concurrency control of its own (the same reason the per-key
+queue was removed). Set either to a positive value to restore a cap — both
+remain available, and `synapse init` writes `0` with the values a shared
+deployment usually wants in the comments.
+
+**What unlimited costs, per route.** The transparent routes stream the body
+and never hold it, so unlimited is free there: a 100 MiB request moved peak RSS
+by **0.7 MiB** (Content-Length and chunked alike) and reached the upstream
+byte-identical. The converting route (`responses_mode: convert`, the default)
+is different — it must decode the whole request (every input string becomes a
+Go string) and then marshal a translated second body, so its peak is a multiple
+of the request size: the same 100 MiB request peaked at **542 MiB of RSS**
+(5.4×). That amplification is inherent to translating the document. Spooling
+the raw bytes to a temp file would remove at most one of those copies, and on
+hosts where `TMPDIR` is a tmpfs (the default on many distributions) it would
+not even leave RAM. So it is documented rather than hidden behind a default
+cap.
+
+**Upgrading.** The previous defaults were `200` and `67108864` (64 MiB). If
+your deployment relied on them — a shared or internet-exposed listener, an
+upstream with its own quota — set them explicitly; a 413 now happens only
+where you ask for it:
+
+```yaml
+limits:
+  max_concurrency: 200
+  max_body_bytes: 67108864   # 64 MiB, the ceiling this shipped with before
+```
+
+Rules of thumb: keep `max_body_bytes` finite on any listener you do not fully
+trust (a cheap 413 instead of an OOM), and keep `max_concurrency` finite when
+one client's burst should not become the upstream's burst.
 
 ## Upstream 429 absorption (`upstream_retry`)
 
