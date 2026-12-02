@@ -68,6 +68,88 @@ func TestBodyRead_StalledUploadIsBounded(t *testing.T) {
 		"stalled upload is still held after timeouts.body_read")
 }
 
+// The converted route keeps its 413 contract: a body over the limit is
+// rejected with the same JSON, the body_too_large counter is the one that
+// moves, and the upstream is never called. Only the *trigger* changed in this
+// change (0 now being "unlimited"); the answer did not.
+func TestResponses_BodyOverLimitStill413(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := testConfig(up.URL)
+	cfg.Limits.MaxBodyBytes = 1024
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.NewRegistry())
+	proxy := httptest.NewServer(s.httpSrv.Handler)
+	t.Cleanup(proxy.Close)
+
+	body := `{"model":"m","input":"` + strings.Repeat("a", 2048) + `"}`
+	resp, err := http.Post(proxy.URL+"/v1/responses", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+	want := `{"error":{"code":"413","message":"request body exceeds proxy limit","type":"invalid_request_error"}}`
+	if strings.TrimSpace(string(got)) != want {
+		t.Fatalf("413 body changed:\n got %s\nwant %s", got, want)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream was called %d times for a rejected body", upstreamCalls.Load())
+	}
+
+	m, err := http.Get(proxy.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricsText, _ := io.ReadAll(m.Body)
+	m.Body.Close()
+	if !strings.Contains(string(metricsText), `protocol_proxy_errors_total{type="body_too_large"} 1`) {
+		t.Fatalf("body_too_large counter missing:\n%s", metricsText)
+	}
+}
+
+// max_body_bytes: 0 (the default) means the converting route stops 413ing:
+// the body is decoded whatever its size, and the request reaches the upstream.
+// What that costs per request is the operator's trade-off (see
+// config.Limits.MaxBodyBytes) — this pins the behavior, not a bound.
+func TestResponses_UnlimitedBodyAccepted(t *testing.T) {
+	up := &fakeUpstream{}
+	upSrv := httptest.NewServer(up)
+	t.Cleanup(upSrv.Close)
+
+	cfg := testConfig(upSrv.URL)
+	cfg.Limits.MaxBodyBytes = 0
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.NewRegistry())
+	proxy := httptest.NewServer(s.httpSrv.Handler)
+	t.Cleanup(proxy.Close)
+
+	body := `{"model":"m","input":"` + strings.Repeat("a", 1<<20) + `"}`
+	resp, err := http.Post(proxy.URL+"/v1/responses", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		got, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, got)
+	}
+
+	up.mu.Lock()
+	forwarded := len(up.lastBody)
+	up.mu.Unlock()
+	if forwarded == 0 {
+		t.Fatal("converted body never reached the upstream")
+	}
+}
+
 func waitFor(t *testing.T, within time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(within)

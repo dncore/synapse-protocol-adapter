@@ -205,8 +205,12 @@ func (c *Client) CloseIdleConnections() {
 }
 
 // ReadAllWithLimit drains r into memory, failing once the total exceeds
-// limit bytes.
+// limit bytes. A limit <= 0 means unlimited, matching
+// limits.max_body_bytes 0.
 func ReadAllWithLimit(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(r)
+	}
 	buf, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err

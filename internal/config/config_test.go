@@ -122,6 +122,108 @@ func TestValidate_UnlimitedConcurrency(t *testing.T) {
 	}
 }
 
+// Both limits default to "no limit": this is a protocol translator, not a
+// policing gateway. A positive value restores a cap, and the SSE line bound
+// stays, because a line is never a document.
+func TestDefaults_NoLimits(t *testing.T) {
+	cfg := Defaults()
+	if cfg.Limits.MaxConcurrency != 0 || cfg.Limits.MaxBodyBytes != 0 {
+		t.Fatalf("limits must default to unlimited, got concurrency=%d body=%d",
+			cfg.Limits.MaxConcurrency, cfg.Limits.MaxBodyBytes)
+	}
+	if cfg.Limits.MaxSSELine != 16<<20 {
+		t.Fatalf("limits.max_sse_line_bytes default = %d, want 16 MiB", cfg.Limits.MaxSSELine)
+	}
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+}
+
+// 0 is accepted on every route and in every mode. The converting route's
+// memory amplification without a cap is documented (Limits.MaxBodyBytes), not
+// turned into a startup error — refusing it would make the default config
+// invalid, since responses_mode defaults to convert.
+func TestValidate_MaxBodyBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*Config)
+		want string // "" = must validate
+	}{
+		{"default (unlimited)", func(c *Config) {}, ""},
+		{"convert unlimited", func(c *Config) { c.Limits.MaxBodyBytes = 0 }, ""},
+		{"convert one byte", func(c *Config) { c.Limits.MaxBodyBytes = 1 }, ""},
+		{"passthrough unlimited", func(c *Config) {
+			c.Upstream.ResponsesMode = "passthrough"
+			c.Limits.MaxBodyBytes = 0
+		}, ""},
+		{"passthrough unlimited with gpt6-tools", func(c *Config) {
+			c.Upstream.ResponsesMode = "passthrough"
+			c.Upstream.AnthropicMode = AnthropicModeGPT6Tools
+			c.Limits.MaxBodyBytes = 0
+		}, ""},
+		{"negative", func(c *Config) { c.Limits.MaxBodyBytes = -1 }, "max_body_bytes must be >= 0"},
+		{"passthrough negative", func(c *Config) {
+			c.Upstream.ResponsesMode = "passthrough"
+			c.Limits.MaxBodyBytes = -1
+		}, "max_body_bytes must be >= 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			tc.mut(&cfg)
+			err := Validate(&cfg)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("want valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error mentioning %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// PROXY_LIMITS_MAX_BODY_BYTES=0 must reach the config as 0 (unlimited) and
+// keep the env > file > default precedence, on either route.
+func TestLoad_EnvZeroBodyBytesOverridesFile(t *testing.T) {
+	path := writeTemp(t, `
+upstream:
+  base_url: "http://file:8000/v1"
+  responses_mode: passthrough
+limits:
+  max_body_bytes: 33554432
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Limits.MaxBodyBytes != 32<<20 {
+		t.Fatalf("file value lost: %d", cfg.Limits.MaxBodyBytes)
+	}
+
+	t.Setenv("PROXY_LIMITS_MAX_BODY_BYTES", "0")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("env=0 (unlimited) must load: %v", err)
+	}
+	if cfg.Limits.MaxBodyBytes != 0 {
+		t.Fatalf("env override to 0 failed: %d", cfg.Limits.MaxBodyBytes)
+	}
+
+	// The same variable on the converting route — where 0 is the built-in
+	// default — must load just as well.
+	t.Setenv("PROXY_UPSTREAM_RESPONSES_MODE", "convert")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("env=0 must load on the converting route: %v", err)
+	}
+	if cfg.Limits.MaxBodyBytes != 0 {
+		t.Fatalf("env override lost on the converting route: %d", cfg.Limits.MaxBodyBytes)
+	}
+}
+
 func TestLoad_ResponsesModeNormalizationAndEnv(t *testing.T) {
 	// Empty normalizes to convert.
 	cfg, err := Load("")

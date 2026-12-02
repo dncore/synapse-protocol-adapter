@@ -262,6 +262,81 @@ func TestPassthrough_LargeBodyUnbuffered(t *testing.T) {
 	}
 }
 
+// limits.max_body_bytes: 0 (the default) must change nothing about forwarding
+// on the transparent routes: the body is streamed, never held, so unlimited
+// costs no memory and loses no bytes.
+func TestPassthrough_UnlimitedBodyBytesStillStreams(t *testing.T) {
+	var got int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		got = n
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(up.Close)
+
+	cfg := testConfig(up.URL)
+	cfg.Upstream.ResponsesMode = "passthrough"
+	cfg.Limits.MaxBodyBytes = 0
+	s := New(cfg, newTestLogger(), newTestRegistry())
+	proxy := httptest.NewServer(s.httpSrv.Handler)
+	t.Cleanup(proxy.Close)
+
+	// Larger than every buffer budget (upstream_retry.buffer_max_bytes), so a
+	// body held anywhere would show up as truncation or as a rewrite.
+	const size = 8 << 20
+	body := strings.Repeat("y", size)
+	resp, err := http.Post(proxy.URL+"/v1/responses", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if got != size {
+		t.Fatalf("body truncated or buffered with max_body_bytes=0: got %d bytes upstream", got)
+	}
+}
+
+// With max_body_bytes unlimited (0, the default) the Anthropic takeover still
+// needs a positive budget to hold the body it must decode to elect a route.
+// It falls back to the rewrite budget rather than deciding on a body it was
+// willing to hold without one.
+func TestBufferRequestBody_TakeoverBudgetWhenUnlimited(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1/")
+	cfg.Upstream.AnthropicMode = config.AnthropicModeGPT6Tools
+	cfg.Limits.MaxBodyBytes = 0
+	// No retry buffer and no rewriter: the fallback budget is the only thing
+	// that can make an eligible body buffered at all.
+	cfg.UpstreamRetry.Enabled = false
+	cfg.Passthrough.ModelQuirks = false
+	cfg.Passthrough.ModelAliases = nil
+	s := New(cfg, newTestLogger(), newTestRegistry())
+
+	small := strings.Repeat("x", 1024)
+	r := httptest.NewRequest(http.MethodPost, "/api/anthropic/v1/messages", strings.NewReader(small))
+	got, err := s.bufferRequestBody(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(got)) != int64(len(small)) {
+		t.Fatalf("takeover-eligible body not buffered at max_body_bytes=0: got %d of %d bytes",
+			len(got), len(small))
+	}
+
+	// Above the fallback budget: not buffered, so the takeover declines and
+	// the request streams through untouched.
+	big := strings.Repeat("x", int(cfg.Passthrough.MaxRewriteBytes)+1)
+	r = httptest.NewRequest(http.MethodPost, "/api/anthropic/v1/messages", strings.NewReader(big))
+	got, err = s.bufferRequestBody(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatalf("body above the fallback budget was buffered (%d bytes)", len(got))
+	}
+}
+
 func TestMetrics_PassthroughCounter(t *testing.T) {
 	proxy, _ := newPassthroughTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))

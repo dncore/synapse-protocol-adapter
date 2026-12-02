@@ -372,8 +372,8 @@ YAML 文件 + 环境变量覆盖。**配置中刻意不含任何凭据。**
 | `upstream.base_url` | `http://127.0.0.1:8000/v1` | `PROXY_UPSTREAM_BASE_URL` | completions 路径之前的部分 |
 | `upstream.path` | `/chat/completions` | `PROXY_UPSTREAM_PATH` | 拼接在 `base_url` 后；legacy 后端设为 `/completions` |
 | `upstream.responses_mode` | `convert` | `PROXY_UPSTREAM_RESPONSES_MODE` | `convert` 把 `POST /v1/responses` 翻译成 chat completions；`passthrough` 转发到 upstream 的**原生** `/responses` 端点（适用于已实现 Responses API 的 provider——保留 reasoning item、服务端工具、store 语义） |
-| `limits.max_concurrency` | `200` | `PROXY_LIMITS_MAX_CONCURRENCY` | 最大在途请求数；超出排队（背压）。`0` = 不限制 |
-| `limits.max_body_bytes` | `67108864` | `PROXY_LIMITS_MAX_BODY_BYTES` | 客户端请求体上限（字节） |
+| `limits.max_concurrency` | `0` | `PROXY_LIMITS_MAX_CONCURRENCY` | 最大在途请求数；超出排队（背压）。`0` = 不限制，默认值（见[默认不设资源限制](#默认不设资源限制)） |
+| `limits.max_body_bytes` | `0` | `PROXY_LIMITS_MAX_BODY_BYTES` | 客户端请求体上限（字节），同时约束转换路由解析的上游响应体。`0` = 不限制，默认值（见[默认不设资源限制](#默认不设资源限制)） |
 | `limits.max_sse_line_bytes` | `16777216` | — | 单条 SSE data 行上限（大 tool 参数） |
 | `upstream_retry.enabled` | `true` | `PROXY_UPSTREAM_RETRY_ENABLED` | 吸收上游瞬时 429（见[上游 429 吸收](#上游-429-吸收upstream_retry)）；关闭 = 429 原样透传 |
 | `upstream_retry.max_attempts` | `5` | `PROXY_UPSTREAM_RETRY_MAX_ATTEMPTS` | 上游尝试总数（含首次）；`1` = 不重试 |
@@ -402,6 +402,36 @@ synapse check-config --config config.yaml
 ```
 
 配置非法时以非零码退出，并精确指出字段与期望值。
+
+### 默认不设资源限制
+
+`limits.max_concurrency` 与 `limits.max_body_bytes` 的默认值都是 `0`——不限制。
+代理只做翻译与转发，不替调用方做限流，也不自行增加并发控制（与删除 per-key
+队列的理由相同）。把任一项设为正值即可恢复上限；这两项能力都保留着，`synapse
+init` 生成的模板里写 `0`，并把共享部署常用的取值放在注释中。
+
+**"不限制"的代价按路由区分。** 透明路由把请求体流式转发、从不持有，因此那里的
+不限制不花任何代价：100 MiB 请求的峰值 RSS 只增加 **0.7 MiB**（Content-Length
+与 chunked 相同），且逐字节到达上游。转换路由（`responses_mode: convert`，默认
+值）不同——它必须解码整个请求（每段文本都变成 Go string）再序列化出翻译后的
+第二份请求体，因此峰值是请求体大小的数倍：同样 100 MiB 的请求峰值 RSS 为
+**542 MiB**（5.4 倍）。这个放大是「翻译整篇文档」的固有成本。把原始字节落盘
+最多只能省掉其中一份拷贝；而当 `TMPDIR` 位于 tmpfs 上时（许多发行版的默认
+配置），落盘根本不省内存。所以它被写进文档，而不是用默认值盖住。
+
+**升级注意。** 旧版默认值是 `200` 与 `67108864`（64 MiB）。如果你的部署依赖过
+它们——共享或对公网开放的监听、上游自带配额——请显式写出来；现在只有你主动
+设置时才会出现 413：
+
+```yaml
+limits:
+  max_concurrency: 200
+  max_body_bytes: 67108864   # 64 MiB，旧版默认上限
+```
+
+经验法则：对不完全信任的监听地址保持 `max_body_bytes` 有限（用一个廉价的 413
+代替 OOM）；当不希望单个客户端的突发变成上游的突发时，保持 `max_concurrency`
+有限。
 
 ## 上游 429 吸收（`upstream_retry`）
 

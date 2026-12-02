@@ -329,8 +329,18 @@ func (s *Server) bufferRequestBody(r *http.Request) ([]byte, error) {
 	}
 	// The Anthropic takeover needs the decoded body to decide, so eligible
 	// requests are buffered up to the same ceiling the converted route uses.
-	if s.anthropicTakeoverEligible(r) && int64(s.cfg.Limits.MaxBodyBytes) > limit {
-		limit = int64(s.cfg.Limits.MaxBodyBytes)
+	// With max_body_bytes unlimited (0, the default) there is no such ceiling;
+	// the takeover then falls back to the rewrite budget, which is the bound
+	// every other body-rewriting path already uses, rather than deciding on a
+	// body it was willing to hold without one.
+	if s.anthropicTakeoverEligible(r) {
+		budget := int64(s.cfg.Limits.MaxBodyBytes)
+		if budget <= 0 {
+			budget = s.cfg.Passthrough.MaxRewriteBytes
+		}
+		if budget > limit {
+			limit = budget
+		}
 	}
 	if limit == 0 || r.Body == nil || r.ContentLength < 0 || r.ContentLength > limit {
 		return nil, nil
