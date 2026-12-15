@@ -116,6 +116,80 @@ func TestConvertRequest_ToolLoop(t *testing.T) {
 	}
 }
 
+// The Codex app can inject a user message (a goal edit) between an
+// assistant's tool_calls and the function_call_output items answering them
+// (measured 2026-12-15 on the deployed relay). Chat providers reject tool
+// messages that do not directly follow the assistant tool_calls message, so
+// conversion moves the matching tool messages next to the call and keeps the
+// interrupted messages behind them.
+func TestConvertRequest_InterleavedMessageBetweenToolCallsAndOutputs(t *testing.T) {
+	req := &responses.Request{
+		Model: "deepseek-v4.1-flash",
+		Input: responses.Input{Items: []responses.Item{
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "run two commands"}},
+			{Type: "function_call", CallID: "call_1", Name: "exec_command", Arguments: strPtr(`{"cmd":"a"}`)},
+			{Type: "function_call", CallID: "call_2", Name: "exec_command", Arguments: strPtr(`{"cmd":"b"}`)},
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "goal edited"}},
+			{Type: "function_call_output", CallID: "call_1", Output: &responses.OutputContent{String: "out-a"}},
+			{Type: "function_call_output", CallID: "call_2", Output: &responses.OutputContent{String: "out-b"}},
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "goal context"}},
+			{Type: "message", Role: "developer", Content: &responses.ItemContent{String: "<command_sessions>running 1</command_sessions>"}},
+		}},
+	}
+	out, err := ConvertRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoles := []string{"user", "assistant", "tool", "tool", "user", "user", "system"}
+	if len(out.Messages) != len(wantRoles) {
+		t.Fatalf("want %d messages, got %d: %+v", len(wantRoles), len(out.Messages), out.Messages)
+	}
+	for i, want := range wantRoles {
+		if out.Messages[i].Role != want {
+			t.Fatalf("message %d: want role %q, got %q (%+v)", i, want, out.Messages[i].Role, out.Messages)
+		}
+	}
+	if len(out.Messages[1].ToolCalls) != 2 ||
+		out.Messages[1].ToolCalls[0].ID != "call_1" || out.Messages[1].ToolCalls[1].ID != "call_2" {
+		t.Fatalf("assistant tool_calls lost: %+v", out.Messages[1])
+	}
+	if out.Messages[2].ToolCallID != "call_1" || out.Messages[2].Content.String != "out-a" ||
+		out.Messages[3].ToolCallID != "call_2" || out.Messages[3].Content.String != "out-b" {
+		t.Fatalf("tool messages not moved directly after the tool_calls: %+v / %+v", out.Messages[2], out.Messages[3])
+	}
+	if out.Messages[4].Content.String != "goal edited" ||
+		out.Messages[5].Content.String != "goal context" ||
+		out.Messages[6].Content.String != "<command_sessions>running 1</command_sessions>" {
+		t.Fatalf("interrupted messages lost or reordered: %+v", out.Messages[4:])
+	}
+}
+
+// A block whose tool outputs are missing cannot be made valid by reordering,
+// and dropping messages would lose history; the order is left untouched.
+func TestConvertRequest_InterleavedIncompleteToolBlockUntouched(t *testing.T) {
+	req := &responses.Request{
+		Model: "m",
+		Input: responses.Input{Items: []responses.Item{
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "run"}},
+			{Type: "function_call", CallID: "call_1", Name: "exec_command", Arguments: strPtr(`{"cmd":"a"}`)},
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "mid"}},
+		}},
+	}
+	out, err := ConvertRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoles := []string{"user", "assistant", "user"}
+	if len(out.Messages) != len(wantRoles) {
+		t.Fatalf("want %d messages, got %d", len(wantRoles), len(out.Messages))
+	}
+	for i, want := range wantRoles {
+		if out.Messages[i].Role != want {
+			t.Fatalf("message %d: want role %q, got %q", i, want, out.Messages[i].Role)
+		}
+	}
+}
+
 func TestConvertRequest_ToolsAndChoice(t *testing.T) {
 	strict := true
 	req := &responses.Request{

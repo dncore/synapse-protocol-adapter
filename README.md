@@ -293,6 +293,7 @@ else. Only HTTP is forwarded (no WebSocket upgrades).
 | `prompt` (legacy alternative) | honored when `input` is absent |
 | `developer` role messages | normalized to `system` (semantically identical, universally accepted) |
 | consecutive `function_call` items (parallel calls) | merged into ONE assistant message with N `tool_calls` |
+| a `user`/`developer` message injected between `function_call` and its `function_call_output` (Codex mid-turn goal edit) | the answering tool messages move directly after the assistant `tool_calls` message; the interrupted messages follow in their original order (providers reject tool messages that do not directly follow the call) |
 | `function_call` with only `id`, no `call_id` | `id` used as the tool call id |
 | `reasoning.effort` | forwarded as chat `reasoning_effort` (unsupported providers ignore it); on a **gpt-6** tool-bearing turn it is kept when the model accepts it and otherwise replaced by that model's floor — the client's own value on luna (`low`/`medium`/`high`/`xhigh`/`none` all pass), the floor `"low"` on the Sol ids, which reject `"none"` and refuse an omitted effort |
 | `temperature`, `top_p` | same names; dropped where the upstream refuses them — luna while reasoning is on, the Sol ids on every tool-bearing turn |

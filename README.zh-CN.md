@@ -266,6 +266,7 @@ function 参数，并按模型方言发 `max_completion_tokens` + 该模型接�
 | `prompt`（legacy 备选） | `input` 缺失时启用 |
 | `developer` 角色消息 | 归一为 `system`（语义等价，普遍被接受） |
 | 连续 `function_call` item（并行调用） | 合并为一条带 N 个 `tool_calls` 的 assistant 消息 |
+| 夹在 `function_call` 与其 `function_call_output` 之间的 `user`/`developer` 消息（Codex 回合中改 goal） | 对应的 tool 消息紧贴 assistant 的 `tool_calls` 消息，被打断的消息按原顺序排到其后（provider 不接受不紧跟在 `tool_calls` 后的 tool 消息） |
 | 只有 `id` 没有 `call_id` 的 `function_call` | 用 `id` 作为 tool call id |
 | `reasoning.effort` | 作为 chat 的 `reasoning_effort` 转发（不支持的 provider 会忽略）；**gpt-6** 带 `tools` 的回合，模型接受时保留客户端给的值，不接受时才替换成该模型的下限——luna 自己那组（`low`/`medium`/`high`/`xhigh`/`none`）全都通过，Sol 两个 id 是下限 `"low"`（它们拒收 `"none"`，也不接受省略） |
 | `temperature`、`top_p` | 同名；上游拒收的位置丢弃——luna 在推理开启时，Sol 两个 id 在所有带工具的回合 |

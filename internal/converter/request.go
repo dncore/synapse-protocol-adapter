@@ -189,10 +189,78 @@ func convertMessages(req *responses.Request) ([]completions.Message, error) {
 		msgs = append([]completions.Message{sys}, msgs...)
 	}
 
+	msgs = normalizeToolMessageOrder(msgs)
+
 	if len(msgs) == 0 {
 		return nil, errors.New("input must not be empty")
 	}
 	return msgs, nil
+}
+
+// normalizeToolMessageOrder enforces the chat-completions contract that the
+// tool messages answering an assistant message directly follow it.
+//
+// The Responses input pairs function_call and function_call_output items by
+// call_id, not by adjacency, and some clients exploit that: the Codex app
+// injected a goal-edit user message between an assistant's two function_calls
+// and the function_call_outputs answering them (measured 2026-12-15), which
+// converted into assistant(tool_calls) → user → tool → tool. Providers reject
+// that shape ("Messages with role 'tool' must be a response to a preceding
+// message with 'tool_calls'"), and because the client replays the same
+// history every following request fails identically.
+//
+// The interrupted block is therefore put back into chat order: all tool
+// messages answering the assistant's calls move directly after it, and the
+// messages that sat between them follow in their original order. A block
+// whose calls cannot all be matched ahead (another assistant tool turn in
+// the way, or a missing output) is left untouched — reordering cannot make
+// it valid, and silently dropping anything would lose history.
+func normalizeToolMessageOrder(msgs []completions.Message) []completions.Message {
+	for i := 0; i < len(msgs); i++ {
+		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
+			continue
+		}
+		pending := make(map[string]struct{}, len(msgs[i].ToolCalls))
+		for _, c := range msgs[i].ToolCalls {
+			if c.ID != "" {
+				pending[c.ID] = struct{}{}
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
+
+		var tools, deferred []completions.Message
+		j := i + 1
+		for ; j < len(msgs) && len(pending) > 0; j++ {
+			m := msgs[j]
+			if m.Role == "tool" {
+				if _, ok := pending[m.ToolCallID]; ok {
+					delete(pending, m.ToolCallID)
+					tools = append(tools, m)
+					continue
+				}
+			} else if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+				break // another tool turn before these are answered
+			}
+			deferred = append(deferred, m)
+		}
+		if len(pending) > 0 {
+			continue // incomplete block: keep the original order
+		}
+		if len(deferred) == 0 {
+			continue // already contiguous
+		}
+
+		reordered := make([]completions.Message, 0, len(msgs))
+		reordered = append(reordered, msgs[:i+1]...)
+		reordered = append(reordered, tools...)
+		reordered = append(reordered, deferred...)
+		reordered = append(reordered, msgs[j:]...)
+		msgs = reordered
+		i += len(tools) // next iteration visits the first deferred message
+	}
+	return msgs
 }
 
 // convertMessageItem translates a Responses message item into a chat
