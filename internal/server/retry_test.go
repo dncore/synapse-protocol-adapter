@@ -53,6 +53,12 @@ func TestTransientStreamErrorClassification(t *testing.T) {
 	if !isTransientStreamError([]byte(errorFrame)) {
 		t.Fatal("网关流式错误帧应判为渠道轮换")
 	}
+	// 422 是 provider 的请求体校验拒绝(2026-12-22 实测,如 content part 缺 `text`),
+	// 同一请求体必然复现,不是渠道轮换——不得借此标模型不可用。
+	validationFrame := "data: {\"error\": {\"message\": \"Provider returned 422\", \"type\": \"api_error\", \"http_status\": 422}}\n\n"
+	if isTransientStreamError([]byte(validationFrame)) {
+		t.Fatal("422 校验拒绝不该判为渠道轮换")
+	}
 	normal := "data: {\"id\":\"chatcmpl-x\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"
 	if isTransientStreamError([]byte(normal)) {
 		t.Fatal("正常分片不该命中")

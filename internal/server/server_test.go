@@ -636,6 +636,37 @@ func TestProxy_StreamInBandError(t *testing.T) {
 	}
 }
 
+// The gateway presents a provider-side validation refusal the same way: 200 +
+// first frame "Provider returned 422" with http_status 422 (measured
+// 2026-12-22: a deepseek content part missing `text`). It is a property of the
+// request body, so it is relayed as a non-retriable 400 rather than the
+// default 502 that made clients retry the identical body five times.
+func TestProxy_StreamInBandProviderValidation(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"Provider returned 422\",\"type\":\"api_error\",\"http_status\":422}}\n\n")
+	}))
+	defer up.Close()
+
+	s := newTestServer(t, up.URL)
+	proxySrv := httptest.NewServer(s.httpSrv.Handler)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/responses", "application/json", strings.NewReader(responsesBody(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a provider validation refusal", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "Provider returned 422") {
+		t.Fatalf("upstream message lost:\n%s", body)
+	}
+}
+
 // A rejection arriving after output has already been streamed cannot change
 // the status, so it keeps the error event AND closes the turn properly: the
 // client keeps what it received instead of losing the whole turn.
@@ -758,6 +789,11 @@ func TestInBandRejectionStatus(t *testing.T) {
 		// A bare "limit" must not become a retriable 429: this one is fatal.
 		{"context limit stays an upstream error", completions.ErrorBody{Type: "api_error", Message: "context length limit exceeded"}, http.StatusBadGateway},
 		{"generic", completions.ErrorBody{Type: "api_error", Message: "Provider returned 400"}, http.StatusBadGateway},
+		// Provider-side request validation refusal (measured 2026-12-22): a
+		// deterministic bad body, not a channel problem — 400, not a retriable
+		// 502. The frame carries the provider status as http_status.
+		{"provider validation 422", completions.ErrorBody{Type: "api_error", Message: "Provider returned 422", HTTPStatus: 422}, http.StatusBadRequest},
+		{"provider validation 422 without http_status", completions.ErrorBody{Type: "api_error", Message: "Provider returned 422"}, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

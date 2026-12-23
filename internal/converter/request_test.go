@@ -2,6 +2,7 @@ package converter
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/dncore/synapse-protocol-adapter/internal/completions"
@@ -83,6 +84,36 @@ func TestConvertRequest_RolesAndParts(t *testing.T) {
 	parts := out.Messages[1].Content.Parts
 	if len(parts) != 2 || parts[0].Type != "text" || parts[1].Type != "image_url" || parts[1].ImageURL.URL != "data:image/png;base64,AAA" {
 		t.Fatalf("content parts misconverted: %+v", parts)
+	}
+}
+
+// An empty input_text part must keep its "text" field on the chat wire. The
+// Codex app turns a hook's empty additionalContext into a developer message
+// whose only part is input_text "" (measured 2026-12-22), and the shared
+// gateway's deepseek channel rejects a text part without the field with
+// HTTP 422 "missing field `text`" — which streaming clients see only as
+// "Provider returned 422".
+func TestConvertRequest_EmptyTextPartKeepsTextField(t *testing.T) {
+	req := &responses.Request{
+		Model: "deepseek-v4.1-flash",
+		Input: responses.Input{Items: []responses.Item{
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "hi"}},
+			{Type: "message", Role: "developer", Content: &responses.ItemContent{Parts: []responses.ContentPart{
+				{Type: "input_text", Text: ""},
+			}}},
+		}},
+	}
+	out, err := ConvertRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"role":"system","content":[{"type":"text","text":""}]}`
+	if !strings.Contains(string(body), want) {
+		t.Fatalf("empty text part lost its text field:\n%s", body)
 	}
 }
 

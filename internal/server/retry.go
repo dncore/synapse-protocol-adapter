@@ -53,7 +53,12 @@ var transientUpstreamPatterns = []*regexp.Regexp{
 	// the error arrives as the first SSE frame with this generic message and
 	// the real text is lost. Full-match: the entire message is only this
 	// sentence, nothing client-supplied can ride along.
-	regexp.MustCompile(`^Provider returned [45]\d\d$`),
+	//
+	// 400 (measured 2026-10-12) and 5xx are the channel-rotation shape. 422 is
+	// deliberately not here: it is the provider's request-validation refusal
+	// (a content part without `text`, measured 2026-12-22) — deterministic for
+	// the same body, so marking the model unavailable would be a false alarm.
+	regexp.MustCompile(`^Provider returned (400|5\d\d)$`),
 }
 
 // upstreamErrorText pulls the human message out of an upstream error body.

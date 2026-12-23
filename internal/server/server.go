@@ -697,6 +697,17 @@ func inBandRejectionStatus(err *completions.ErrorBody) int {
 	case strings.Contains(hay, "forbidden"), strings.Contains(hay, "permission"),
 		strings.Contains(hay, "unauthorized"), strings.Contains(hay, "access denied"):
 		return http.StatusForbidden
+	// The gateway's streamed wrapper for a provider-side request validation
+	// refusal: 200 + {"error":{"message":"Provider returned 422",
+	// "http_status":422}} (measured 2026-12-22; the provider's own body read
+	// "missing field `text`" about a content part). The request itself is
+	// malformed, not the channel, so answer 400 — a status clients do not
+	// spend their retry budget on for a body that would fail identically.
+	// Matching the status is structural; the exact message is the fallback
+	// for a frame that omits http_status.
+	case err.HTTPStatus == http.StatusUnprocessableEntity,
+		strings.TrimSpace(err.Message) == "Provider returned 422":
+		return http.StatusBadRequest
 	default:
 		return http.StatusBadGateway
 	}

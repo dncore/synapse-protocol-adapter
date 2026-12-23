@@ -85,6 +85,24 @@ type ContentPart struct {
 	ImageURL *ImageURL `json:"image_url,omitempty"`
 }
 
+// MarshalJSON always emits "text" on a text part, even when it is empty.
+// The omitempty tag above would turn {"type":"text","text":""} into
+// {"type":"text"}, and the shared gateway's deepseek channel rejects a text
+// part without the field with HTTP 422 "missing field `text`" (measured
+// 2026-12-22; the explicit empty string is accepted). An empty text part is
+// real traffic: the Codex app materializes a hook's empty additionalContext
+// as a developer message whose only part is input_text "".
+func (p ContentPart) MarshalJSON() ([]byte, error) {
+	if p.Type == "text" {
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{p.Type, p.Text})
+	}
+	type plain ContentPart
+	return json.Marshal(plain(p))
+}
+
 // ImageURL is the image reference of an image_url content part. Either a
 // data: URI or an https: URL.
 type ImageURL struct {
@@ -201,4 +219,8 @@ type ErrorBody struct {
 	Type    string  `json:"type,omitempty"`
 	Code    string  `json:"code,omitempty"`
 	Param   string  `json:"param,omitempty"`
+	// HTTPStatus is the gateway's own summary of the provider's status in
+	// its streamed error frame (e.g. {"message":"Provider returned 422",
+	// "http_status":422}); absent on ordinary error bodies.
+	HTTPStatus int `json:"http_status,omitempty"`
 }
