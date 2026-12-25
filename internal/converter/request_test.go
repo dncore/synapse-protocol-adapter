@@ -117,6 +117,60 @@ func TestConvertRequest_EmptyTextPartKeepsTextField(t *testing.T) {
 	}
 }
 
+// A replayed function_call whose arguments are empty, blank, or missing must
+// still carry a JSON arguments value on the chat wire. Codex records a call
+// whose arguments never arrived as "" (a heartbeat call in the stuck thread,
+// 2026-12-25), and the gateway's provider deserializer rejects a tool_call
+// without the key with HTTP 422 "missing field `arguments`" — which the
+// gateway streams as the bare "Provider returned 422", so every later
+// request replaying that history failed identically. "{}" is the canonical
+// empty-argument object.
+func TestConvertRequest_EmptyFunctionCallArgumentsNormalized(t *testing.T) {
+	req := &responses.Request{
+		Model: "deepseek-v4.1-flash",
+		Input: responses.Input{Items: []responses.Item{
+			{Type: "message", Role: "user", Content: &responses.ItemContent{String: "hi"}},
+			{Type: "function_call", CallID: "call_empty", Name: "heartbeat", Arguments: strPtr("")},
+			{Type: "function_call", CallID: "call_missing", Name: "heartbeat"},
+			{Type: "function_call", CallID: "call_blank", Name: "heartbeat", Arguments: strPtr("   ")},
+			{Type: "function_call", CallID: "call_ok", Name: "get_weather", Arguments: strPtr(`{"city":"SF"}`)},
+			{Type: "function_call_output", CallID: "call_empty", Output: &responses.OutputContent{String: "unsupported call: heartbeat"}},
+			{Type: "function_call_output", CallID: "call_missing", Output: &responses.OutputContent{String: "unsupported call: heartbeat"}},
+			{Type: "function_call_output", CallID: "call_blank", Output: &responses.OutputContent{String: "unsupported call: heartbeat"}},
+			{Type: "function_call_output", CallID: "call_ok", Output: &responses.OutputContent{String: "{}"}},
+		}},
+	}
+	out, err := ConvertRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Messages) != 6 {
+		t.Fatalf("want 6 messages (user, assistant, 4 tool), got %d: %+v", len(out.Messages), out.Messages)
+	}
+	calls := out.Messages[1].ToolCalls
+	if len(calls) != 4 {
+		t.Fatalf("want 4 merged tool calls, got %d", len(calls))
+	}
+	for i := 0; i < 3; i++ {
+		if calls[i].Function.Arguments != "{}" {
+			t.Fatalf("call %d (%s): arguments = %q, want {}", i, calls[i].ID, calls[i].Function.Arguments)
+		}
+	}
+	if calls[3].Function.Arguments != `{"city":"SF"}` {
+		t.Fatalf("non-empty arguments altered: %q", calls[3].Function.Arguments)
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(body), `"arguments":"{}"`); n != 3 {
+		t.Fatalf("want 3 normalized arguments on the chat wire, got %d:\n%s", n, body)
+	}
+	if strings.Contains(string(body), `"function":{"name":"heartbeat"}`) {
+		t.Fatalf("a heartbeat tool_call reached the chat wire without arguments:\n%s", body)
+	}
+}
+
 func TestConvertRequest_ToolLoop(t *testing.T) {
 	req := &responses.Request{
 		Model: "m",

@@ -575,7 +575,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Stream {
 		s.metrics.StreamingRequests.Inc()
-		s.streamResponse(w, r, ctx, cancel, resp, &req, start)
+		s.streamResponse(w, r, ctx, cancel, resp, &req, chatReq, start)
 	} else {
 		s.encodedResponse(w, resp, &req, start)
 	}
@@ -626,7 +626,7 @@ func (s *Server) respondEmulated(w http.ResponseWriter, r *http.Request, ctx con
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(bytes.NewReader(converter.SynthesizeChatSSE(&chat))),
 		}
-		s.streamResponse(w, r, ctx, cancel, synth, req, start)
+		s.streamResponse(w, r, ctx, cancel, synth, req, nil, start)
 		return
 	}
 	s.writeConvertedResponse(w, &chat, resp, req, start)
@@ -705,12 +705,74 @@ func inBandRejectionStatus(err *completions.ErrorBody) int {
 	// spend their retry budget on for a body that would fail identically.
 	// Matching the status is structural; the exact message is the fallback
 	// for a frame that omits http_status.
-	case err.HTTPStatus == http.StatusUnprocessableEntity,
-		strings.TrimSpace(err.Message) == "Provider returned 422":
+	case isProviderValidationFrame(err):
 		return http.StatusBadRequest
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+// isProviderValidationFrame reports whether an in-band error frame is the
+// gateway's status-only wrapper for a provider-side request validation
+// refusal (a 422 from the provider, streamed as HTTP 200 + first frame
+// {"message":"Provider returned 422","http_status":422}). The frame carries
+// no detail: the provider's own explanation ("missing field `arguments`",
+// measured 2026-12-25) is discarded by the gateway in stream mode.
+func isProviderValidationFrame(err *completions.ErrorBody) bool {
+	return err != nil && (err.HTTPStatus == http.StatusUnprocessableEntity ||
+		strings.TrimSpace(err.Message) == "Provider returned 422")
+}
+
+// providerValidationRecoveryTimeout bounds the non-streaming replay that
+// recovers a provider's validation message (and, if the replay unexpectedly
+// succeeds, its answer). A schema refusal answers immediately; a timeout or
+// failure simply leaves the generic gateway sentence as the message.
+const providerValidationRecoveryTimeout = 15 * time.Second
+
+// recoverProviderValidation replays the converted chat request with
+// stream:false. The gateway attaches the provider's real error text only to
+// a non-streaming response; its streamed refusal is the bare "Provider
+// returned 422". The replay either returns that detail message, or — if the
+// provider accepts it — the completed chat response for the caller to serve
+// as a stream. Both outcomes are best-effort: "" / nil means keep the
+// original in-band message.
+func (s *Server) recoverProviderValidation(ctx context.Context, chatReq *completions.Request, header http.Header) (string, *completions.Response) {
+	probe := *chatReq
+	probe.Stream = false
+	probe.StreamOptions = nil
+	body, err := json.Marshal(&probe)
+	if err != nil {
+		return "", nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, providerValidationRecoveryTimeout)
+	defer cancel()
+	resp, err := s.client.Do(probeCtx, body, header, false)
+	if err != nil {
+		return "", nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _, _ := upstreamErrorDetails(resp)
+		if msg == "" || msg == "Provider returned 422" {
+			return "", nil
+		}
+		return msg, nil
+	}
+	// An upstream that ignores stream:false streams again; its first frame
+	// is the same rejection we already have, so do not parse it as JSON.
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return "", nil
+	}
+	raw, err := upstream.ReadAllWithLimit(resp.Body, int64(s.cfg.Limits.MaxBodyBytes))
+	if err != nil {
+		return "", nil
+	}
+	var chat completions.Response
+	if err := json.Unmarshal(raw, &chat); err != nil || len(chat.Choices) == 0 {
+		return "", nil
+	}
+	return "", &chat
 }
 
 // peekFirstFrameTimeout bounds how long the stream's opening frame is awaited
@@ -737,7 +799,7 @@ const peekFirstFrameTimeout = 2 * time.Second
 // times and then fails the turn with "stream closed before response.completed"
 // (measured 2026-10-13), which the user experiences as a turn that silently
 // stops. An HTTP status is visible to every client.
-func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, ctx context.Context, cancel context.CancelFunc, resp *http.Response, req *responses.Request, start time.Time) {
+func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, ctx context.Context, cancel context.CancelFunc, resp *http.Response, req *responses.Request, chatReq *completions.Request, start time.Time) {
 	rc := http.NewResponseController(w)
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 
@@ -844,11 +906,34 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, ctx cont
 		// without ever carrying a completion.
 		if pending != nil && pending.Error != nil && pending.Error.Message != "" {
 			status := inBandRejectionStatus(pending.Error)
+			msg := pending.Error.Message
+			if chatReq != nil && isProviderValidationFrame(pending.Error) {
+				// The gateway's streamed 422 frame is the bare sentence
+				// "Provider returned 422": the provider's real message only
+				// rides a non-streaming response. Replay without streaming
+				// to recover it — and if the replay succeeds after all,
+				// serve the completion instead of failing a valid turn.
+				detail, chat := s.recoverProviderValidation(ctx, chatReq, r.Header)
+				if chat != nil {
+					s.logger.Info("provider validation frame recovered via non-streaming replay",
+						"request_id", middleware.RequestIDOf(r), "model", req.Model)
+					synth := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(bytes.NewReader(converter.SynthesizeChatSSE(chat))),
+					}
+					s.streamResponse(w, r, ctx, cancel, synth, req, nil, start)
+					return
+				}
+				if detail != "" {
+					msg = detail
+				}
+			}
 			s.metrics.UpstreamErrorsTotal.With("stream_in_band_error").Inc()
 			s.logger.Warn("upstream rejected request in-band before any output",
 				"request_id", middleware.RequestIDOf(r), "status", status,
 				"error_type", pending.Error.Type, "code", pending.Error.Code)
-			s.writeProxyError(w, status, pending.Error.Message)
+			s.writeProxyError(w, status, msg)
 			return
 		}
 	}
@@ -989,20 +1074,38 @@ func (s *Server) forwardUpstreamError(w http.ResponseWriter, resp *http.Response
 
 // upstreamErrorDetails reads an upstream error body (bounded) and extracts
 // the human message plus OpenAI-style type/code, accepting the OpenAI
-// envelope, the FastAPI {"detail":...} envelope, or raw text.
+// envelope {"error":…}, the FastAPI/gateway {"detail":…} envelope (a plain
+// string or an object with message/type/code), or raw text.
 func upstreamErrorDetails(resp *http.Response) (msg, errType, errCode string) {
 	body, _ := upstream.ReadAllWithLimit(resp.Body, 1<<20)
 
 	var parsed completions.Error
-	if err := json.Unmarshal(body, &parsed); err == nil && parsed.Error.Message != "" {
-		msg = parsed.Error.Message
-	}
+	_ = json.Unmarshal(body, &parsed)
+	msg = parsed.Error.Message
 	if msg == "" {
 		var detail struct {
-			Detail string `json:"detail"`
+			Detail json.RawMessage `json:"detail"`
 		}
-		if err := json.Unmarshal(body, &detail); err == nil && detail.Detail != "" {
-			msg = detail.Detail
+		if json.Unmarshal(body, &detail) == nil && len(detail.Detail) > 0 {
+			var s string
+			if json.Unmarshal(detail.Detail, &s) == nil {
+				msg = s
+			} else {
+				var obj struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+					Code    string `json:"code"`
+				}
+				if json.Unmarshal(detail.Detail, &obj) == nil {
+					msg = obj.Message
+					if parsed.Error.Type == "" {
+						parsed.Error.Type = obj.Type
+					}
+					if parsed.Error.Code == "" {
+						parsed.Error.Code = obj.Code
+					}
+				}
+			}
 		}
 	}
 	if msg == "" {

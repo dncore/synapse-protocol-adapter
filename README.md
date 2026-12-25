@@ -301,7 +301,7 @@ else. Only HTTP is forwarded (no WebSocket upgrades).
 | `input[]` `message` items | messages (`system`/`developer`/`user`/`assistant` roles pass through) |
 | `input_text` / `output_text` / `summary_text` parts | `{type:"text"}` parts |
 | `input_image` parts | `{type:"image_url", image_url:{url}}` parts |
-| `function_call` items | assistant message with `tool_calls[]` |
+| `function_call` items | assistant message with `tool_calls[]`; empty, blank, or missing `arguments` become `"{}"` (a tool_call without the key is rejected upstream with HTTP 422, missing `arguments`) |
 | `function_call_output` items | `{role:"tool", tool_call_id, content}` (string **or** content-part array outputs) |
 | `refusal` content parts (history) | text parts carrying the refusal message |
 | `reasoning` items | dropped (no chat equivalent) |
@@ -368,7 +368,13 @@ committed:
   the client yet, so the frame is read before the response is committed and
   the client gets an HTTP status instead — `429` for rate/quota wording
   (matched *first*, since the gateway also labels a spent monthly budget
-  `type:"forbidden"`), `403` for any other permission refusal, `502` otherwise.
+  `type:"forbidden"`), `403` for any other permission refusal, `400` for a
+  provider-side request validation refusal (`http_status: 422`), `502`
+  otherwise. The gateway's streamed 422 frame is the bare sentence
+  "Provider returned 422" (the provider's own text only rides a non-streaming
+  response), so for that frame the proxy replays the request once with
+  `stream:false` to recover the provider's message and relay it — or, if the
+  replay succeeds, serves that completion as a synthesized stream.
   An in-band `error` event alone is invisible to clients that key on the status
   and the terminal event
   (Codex CLI retries five times and then drops the turn), whereas a status is

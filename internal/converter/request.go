@@ -136,8 +136,19 @@ func convertMessages(req *responses.Request) ([]completions.Message, error) {
 				}
 				msgs = append(msgs, *m)
 			case "function_call":
-				arguments := ""
-				if item.Arguments != nil {
+				// A replayed call with no arguments must still carry
+				// "arguments" on the chat wire. The gateway's provider
+				// deserializer rejects a tool_call without the key with
+				// HTTP 422 "missing field `arguments`" (measured
+				// 2026-12-25), and the gateway's streamed wrapper hides
+				// that text behind "Provider returned 422". Codex records
+				// a function_call whose arguments never arrived as "",
+				// replays it on every later request of the thread, and so
+				// one such item wedges the whole session. "{}" is the
+				// canonical empty-argument JSON (the same value the
+				// Anthropic route sends for tool_use with no input).
+				arguments := "{}"
+				if item.Arguments != nil && strings.TrimSpace(*item.Arguments) != "" {
 					arguments = *item.Arguments
 				}
 				call := completions.ToolCall{

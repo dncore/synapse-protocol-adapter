@@ -274,7 +274,7 @@ function 参数，并按模型方言发 `max_completion_tokens` + 该模型接�
 | `input[]` 的 `message` item | 消息（`system`/`developer`/`user`/`assistant` 角色直传） |
 | `input_text` / `output_text` / `summary_text` part | `{type:"text"}` part |
 | `input_image` part | `{type:"image_url", image_url:{url}}` part |
-| `function_call` item | 带 `tool_calls[]` 的 assistant 消息 |
+| `function_call` item | 带 `tool_calls[]` 的 assistant 消息；空、空白或缺失的 `arguments` 归一为 `"{}"`（缺这个键的 tool_call 会被上游以 HTTP 422 拒绝，报 missing `arguments`） |
 | `function_call_output` item | `{role:"tool", tool_call_id, content}`（字符串**或**内容 part 数组） |
 | `refusal` 内容 part（历史） | 携带拒绝文本的 text part |
 | `reasoning` item | 丢弃（chat 侧无对应） |
@@ -338,7 +338,11 @@ finish_reason                           reasoning_summary_text.done（若有）,
   **第一帧**。此时还没有任何内容发给客户端，所以这一帧会在提交响应之前先被
   读取，改用 HTTP 状态码回给客户端 —— 限流/额度措辞 `429`（**先匹配这一支**：
   网关把「月度额度用尽」也标成 `type:"forbidden"`，先判权限就会把会恢复的额度
-  说成永久拒绝）、其余权限拒绝 `403`、其余 `502`。单发一个带内 `error` 事件对「只看状态码和终局事件」的客户端是
+  说成永久拒绝）、其余权限拒绝 `403`、provider 侧请求体校验拒绝（`http_status: 422`）
+  `400`、其余 `502`。网关流式返回的 422 帧只有一句「Provider returned 422」
+  （provider 的真实报错文字只随非流式响应返回），所以对这类帧代理会用
+  `stream:false` 重放一次请求以取回真实报错并转发；若重放反而成功，就把该
+  完成结果合成为流式响应回给客户端。单发一个带内 `error` 事件对「只看状态码和终局事件」的客户端是
   不可见的（Codex CLI 会重试 5 次然后把这一轮丢掉），状态码则可见。等待首帧
   最多 `peekFirstFrameTimeout`（2 秒），因此卡死的上游仍会把 header 交给客户端，
   由客户端自己的超时接管。

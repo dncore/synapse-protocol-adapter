@@ -135,9 +135,13 @@ type ToolCall struct {
 
 // FuncCall carries the function name and (possibly partial, when streamed)
 // JSON arguments of a tool call.
+//
+// Arguments must always be serialized: the gateway's provider deserializer
+// requires the key on every replayed tool_call (a missing key is HTTP 422
+// "missing field `arguments`"), while an explicit empty string is accepted.
 type FuncCall struct {
 	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
+	Arguments string `json:"arguments"`
 }
 
 // Response is the upstream non-streamed response body.

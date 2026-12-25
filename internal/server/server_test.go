@@ -667,6 +667,150 @@ func TestProxy_StreamInBandProviderValidation(t *testing.T) {
 	}
 }
 
+// The gateway's streamed 422 frame drops the provider's explanation, but the
+// same request sent without streaming gets it in the HTTP 422 body. The
+// proxy replays once to recover that text and relays it as the 400 message
+// (measured 2026-12-25: provider deserializer "missing field `arguments`").
+func TestProxy_StreamInBandProviderValidationRelaysDetail(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			fmt.Fprint(w, "data: {\"error\":{\"message\":\"Provider returned 422\",\"type\":\"api_error\",\"http_status\":422}}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprint(w, `{"detail":{"message":"Failed to deserialize the JSON body into the target type: messages[2]: missing field ` + "`arguments`" + `","type":"invalid_request_error","code":"invalid_request_error"}}`)
+	}))
+	defer up.Close()
+
+	s := newTestServer(t, up.URL)
+	proxySrv := httptest.NewServer(s.httpSrv.Handler)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/responses", "application/json", strings.NewReader(responsesBody(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a provider validation refusal", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "missing field `arguments`") {
+		t.Fatalf("provider detail was not relayed:\n%s", body)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected a non-streaming replay to recover the detail, upstream got %d call(s)", calls.Load())
+	}
+}
+
+// If the non-streaming replay is accepted after the streamed 422 frame, the
+// completion is served as a synthesized stream instead of failing a turn the
+// provider actually accepted.
+func TestProxy_StreamInBandProviderValidationRecoversCompletion(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			fmt.Fprint(w, "data: {\"error\":{\"message\":\"Provider returned 422\",\"type\":\"api_error\",\"http_status\":422}}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		fmt.Fprint(w, `{"id":"chatcmpl-9","object":"chat.completion","created":1700000000,"model":"test",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"recovered answer"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+	}))
+	defer up.Close()
+
+	s := newTestServer(t, up.URL)
+	proxySrv := httptest.NewServer(s.httpSrv.Handler)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/responses", "application/json", strings.NewReader(responsesBody(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after a successful replay", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	text := string(body)
+	if !strings.Contains(text, "recovered answer") {
+		t.Fatalf("recovered completion missing from stream:\n%s", text)
+	}
+	if !strings.Contains(text, "event: response.completed") {
+		t.Fatalf("recovered stream not completed:\n%s", text)
+	}
+}
+
+// A non-streaming upstream 422 carries the provider's explanation inside the
+// FastAPI {"detail":{"message":...}} envelope; the relay must surface that
+// text itself, not the raw JSON blob (measured 2026-12-25).
+func TestProxy_NonStreamUpstreamValidationRelaysDetail(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprint(w, `{"detail":{"message":"Failed to deserialize: missing field ` + "`arguments`" + `","type":"invalid_request_error","code":"invalid_request_error"}}`)
+	}))
+	defer up.Close()
+
+	s := newTestServer(t, up.URL)
+	proxySrv := httptest.NewServer(s.httpSrv.Handler)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/responses", "application/json", strings.NewReader(responsesBody(false)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want the upstream 422 preserved", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"message":"Failed to deserialize: missing field ` + "`arguments`" + `"`) {
+		t.Fatalf("provider detail was not relayed cleanly:\n%s", body)
+	}
+}
+
+func TestUpstreamErrorDetails_FastAPIEnvelopes(t *testing.T) {
+	cases := []struct {
+		name, body, wantMsg, wantType, wantCode string
+	}{
+		{
+			"nested detail object",
+			"{\"detail\":{\"message\":\"missing field `arguments`\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request_error\"}}",
+			"missing field `arguments`", "invalid_request_error", "invalid_request_error",
+		},
+		{"detail string", `{"detail":"too many"}`, "too many", "upstream_error", "422"},
+		{"openai envelope", `{"error":{"message":"nope","type":"api_error","code":"x"}}`, "nope", "api_error", "x"},
+		{"raw text", "plain failure", "plain failure", "upstream_error", "422"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, typ, code := upstreamErrorDetails(mkResp(422, "", tc.body))
+			if msg != tc.wantMsg || typ != tc.wantType || code != tc.wantCode {
+				t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", msg, typ, code, tc.wantMsg, tc.wantType, tc.wantCode)
+			}
+		})
+	}
+}
+
 // A rejection arriving after output has already been streamed cannot change
 // the status, so it keeps the error event AND closes the turn properly: the
 // client keeps what it received instead of losing the whole turn.
